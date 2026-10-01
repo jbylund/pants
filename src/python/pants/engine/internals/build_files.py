@@ -26,6 +26,7 @@ from pants.build_graph.address import (
     MaybeAddress,
     ResolveError,
 )
+from pants.engine.addresses import Addresses
 from pants.engine.engine_aware import EngineAwareParameter
 from pants.engine.env_vars import CompleteEnvironmentVars, EnvironmentVars
 from pants.engine.fs import FileContent, GlobMatchErrorBehavior, PathGlobs
