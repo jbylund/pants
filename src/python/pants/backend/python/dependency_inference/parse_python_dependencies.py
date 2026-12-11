@@ -7,15 +7,24 @@ import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from glob import escape
+from pathlib import PurePath
 
 from pants.backend.python.dependency_inference.subsystem import PythonInferSubsystem
 from pants.core.util_rules.source_files import SourceFiles
 from pants.core.util_rules.stripped_source_files import strip_source_roots
 from pants.engine.collection import DeduplicatedCollection
-from pants.engine.fs import CreateDigest, Digest, FileContent
+from pants.engine.fs import CreateDigest, Digest, FileContent, PathGlobs, RemovePrefix
+from pants.engine.internals.native_dep_inference import NativePythonFilesDependencies
 from pants.engine.internals.native_engine import NativeDependenciesRequest
-from pants.engine.intrinsics import create_digest, parse_python_deps
-from pants.engine.rules import collect_rules, rule
+from pants.engine.intrinsics import (
+    create_digest,
+    digest_to_snapshot,
+    parse_python_deps,
+    remove_prefix,
+)
+from pants.engine.rules import collect_rules, implicitly, rule
+from pants.source.source_root import SourceRootRequest, get_optional_source_root
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 from pants.util.resources import read_resource
@@ -126,6 +135,17 @@ async def parse_python_dependencies(
         NativeDependenciesRequest(stripped_sources.snapshot.digest)
     )
 
+    return PythonFilesDependencies(
+        _convert_native_python_dependencies(native_results, python_infer_subsystem)
+    )
+
+
+def _convert_native_python_dependencies(
+    native_results: NativePythonFilesDependencies,
+    python_infer_subsystem: PythonInferSubsystem,
+    *,
+    root_prefix: str = "",
+) -> FrozenDict[str, PythonFileDependencies]:
     path_to_deps = {}
     for path, native_result in native_results.path_to_deps.items():
         imports = dict(native_result.imports)
@@ -150,14 +170,66 @@ async def parse_python_dependencies(
 
         explicit_deps = dict(native_result.explicit_dependencies)
 
-        path_to_deps[path] = PythonFileDependencies(
+        file_path = os.path.join(root_prefix, path) if root_prefix else path
+        path_to_deps[file_path] = PythonFileDependencies(
             ParsedPythonImports(
                 (key, ParsedPythonImportInfo(*value)) for key, value in imports.items()
             ),
             ParsedPythonAssetPaths(sorted(assets)),
             ExplicitPythonDependencies(FrozenDict(explicit_deps)),
         )
-    return PythonFilesDependencies(FrozenDict(path_to_deps))
+    return FrozenDict(path_to_deps)
+
+
+@dataclass(frozen=True)
+class DirectoryPythonDependenciesRequest:
+    directory: str
+
+
+@dataclass(frozen=True)
+class DirectoryPythonDependencies:
+    """Parsed dependencies of a directory's Python files, keyed by build-root-relative path."""
+
+    by_file: FrozenDict[str, PythonFileDependencies]
+
+
+@rule
+async def parse_directory_python_dependencies(
+    request: DirectoryPythonDependenciesRequest, python_infer_subsystem: PythonInferSubsystem
+) -> DirectoryPythonDependencies:
+    empty = DirectoryPythonDependencies(FrozenDict())
+    # A leading `./` keeps a directory that starts with `!` from becoming an exclude glob.
+    glob_prefix = f"./{escape(request.directory)}/" if request.directory else ""
+    snapshot = await digest_to_snapshot(
+        **implicitly(PathGlobs([f"{glob_prefix}*.py", f"{glob_prefix}*.pyi"]))
+    )
+    if not snapshot.files:
+        return empty
+
+    # Every file matched above is directly in this directory and has the same source root.
+    optional_root = await get_optional_source_root(
+        SourceRootRequest(PurePath(request.directory)), **implicitly()
+    )
+    source_root = optional_root.source_root
+    if source_root is None:
+        return empty
+    root_prefix = "" if source_root.path == "." else source_root.path
+    digest = (
+        await remove_prefix(RemovePrefix(snapshot.digest, root_prefix))
+        if root_prefix
+        else snapshot.digest
+    )
+
+    try:
+        native_results = await parse_python_deps(NativeDependenciesRequest(digest))
+    except Exception:
+        # A sibling can fail to parse. Let each requested file take the per-file path.
+        return empty
+    return DirectoryPythonDependencies(
+        _convert_native_python_dependencies(
+            native_results, python_infer_subsystem, root_prefix=root_prefix
+        )
+    )
 
 
 def rules():
