@@ -908,6 +908,56 @@ def test_infer_python_identical_files_with_relative_imports_should_be_treated_di
     )
 
 
+def _infer_imports_at(rule_runner: PythonRuleRunner, address: Address) -> InferredDependencies:
+    target = rule_runner.get_target(address)
+    return rule_runner.request(
+        InferredDependencies,
+        [InferPythonImportDependencies(PythonImportDependenciesInferenceFieldSet.create(target))],
+    )
+
+
+def test_infer_python_imports_for_extensionless_source(
+    imports_rule_runner: PythonRuleRunner,
+) -> None:
+    imports_rule_runner.write_files(
+        {
+            "src/BUILD": dedent(
+                """\
+                python_sources(name="lib")
+                python_source(name="script", source="script")
+                """
+            ),
+            "src/lib.py": "",
+            "src/script": "import lib\n",
+        }
+    )
+
+    assert _infer_imports_at(
+        imports_rule_runner, Address("src", target_name="script")
+    ) == InferredDependencies([Address("src", target_name="lib", relative_file_path="lib.py")])
+
+
+def test_infer_python_imports_falls_back_when_a_sibling_cannot_be_parsed(
+    imports_rule_runner: PythonRuleRunner,
+) -> None:
+    imports_rule_runner.write_files(
+        {
+            "src/BUILD": 'python_sources(name="lib")',
+            "src/lib.py": "",
+            "src/user.py": "import lib\n",
+            "src/latin1.py": b"# caf\xe9\nimport lib\n",
+        }
+    )
+
+    assert _infer_imports_at(
+        imports_rule_runner, Address("src", target_name="lib", relative_file_path="user.py")
+    ) == InferredDependencies([Address("src", target_name="lib", relative_file_path="lib.py")])
+    with engine_error(contains="utf-8"):
+        _infer_imports_at(
+            imports_rule_runner, Address("src", target_name="lib", relative_file_path="latin1.py")
+        )
+
+
 class TestCategoriseImportsInfo:
     address = Address("sample/path")
     import_cases = {

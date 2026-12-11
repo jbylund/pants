@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
@@ -23,10 +24,12 @@ from pants.backend.python.dependency_inference.module_mapper import (
     module_from_stripped_path,
 )
 from pants.backend.python.dependency_inference.parse_python_dependencies import (
+    DirectoryPythonDependenciesRequest,
     ParsedPythonAssetPaths,
     ParsedPythonImports,
     ParsePythonDependenciesRequest,
     PythonFileDependencies,
+    parse_directory_python_dependencies,
 )
 from pants.backend.python.dependency_inference.parse_python_dependencies import (
     parse_python_dependencies as parse_python_dependencies_get,
@@ -416,6 +419,22 @@ async def get_python_source_owners_by_file(
     )
 
 
+async def _parse_deps(
+    field_set: PythonImportDependenciesInferenceFieldSet,
+    python_setup: PythonSetup,
+) -> PythonFileDependencies:
+    file_path = field_set.source.file_path
+    if file_path.endswith((".py", ".pyi")):
+        directory_dependencies = await parse_directory_python_dependencies(
+            DirectoryPythonDependenciesRequest(os.path.dirname(file_path)), **implicitly()
+        )
+        parsed = directory_dependencies.by_file.get(file_path)
+        if parsed is not None:
+            return parsed
+
+    return await _exec_parse_deps(field_set, python_setup)
+
+
 @dataclass(frozen=True)
 class ResolvedParsedPythonDependenciesRequest:
     field_set: PythonImportDependenciesInferenceFieldSet
@@ -501,7 +520,7 @@ async def infer_python_dependencies_via_source(
     if not python_infer_subsystem.imports and not python_infer_subsystem.assets:
         return InferredDependencies([])
 
-    parsed_dependencies = await _exec_parse_deps(request.field_set, python_setup)
+    parsed_dependencies = await _parse_deps(request.field_set, python_setup)
 
     resolve = request.field_set.resolve.normalized_value(python_setup)
 

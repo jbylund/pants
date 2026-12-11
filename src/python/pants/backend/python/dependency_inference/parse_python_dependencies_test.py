@@ -9,11 +9,13 @@ import pytest
 
 from pants.backend.python.dependency_inference import parse_python_dependencies
 from pants.backend.python.dependency_inference.parse_python_dependencies import (
-    ParsedPythonImportInfo as ImpInfo,
-)
-from pants.backend.python.dependency_inference.parse_python_dependencies import (
+    DirectoryPythonDependencies,
+    DirectoryPythonDependenciesRequest,
     ParsePythonDependenciesRequest,
     PythonFilesDependencies,
+)
+from pants.backend.python.dependency_inference.parse_python_dependencies import (
+    ParsedPythonImportInfo as ImpInfo,
 )
 from pants.backend.python.target_types import PythonSourceField, PythonSourceTarget
 from pants.backend.python.util_rules import pex
@@ -36,9 +38,32 @@ def rule_runner() -> RuleRunner:
             *pex.rules(),
             QueryRule(SourceFiles, [SourceFilesRequest]),
             QueryRule(PythonFilesDependencies, [ParsePythonDependenciesRequest]),
+            QueryRule(DirectoryPythonDependencies, [DirectoryPythonDependenciesRequest]),
         ],
         target_types=[PythonSourceTarget],
     )
+
+
+def test_parse_directory_with_literal_glob_characters(rule_runner: RuleRunner) -> None:
+    rule_runner.set_options(["--source-root-patterns=['/src']"])
+    rule_runner.write_files(
+        {
+            "src/pkg[one]/a.py": "import os\n",
+            "src/pkg[one]/b.pyi": "import re\n",
+            "src/pkg[one]/script": "import sys\n",
+            "src/pkg[one]/child/c.py": "import sys\n",
+            "src/pkgo/other.py": "import sys\n",
+        }
+    )
+
+    result = rule_runner.request(
+        DirectoryPythonDependencies, [DirectoryPythonDependenciesRequest("src/pkg[one]")]
+    )
+
+    assert {path: dict(deps.imports) for path, deps in result.by_file.items()} == {
+        "src/pkg[one]/a.py": {"os": ImpInfo(1, False)},
+        "src/pkg[one]/b.pyi": {"re": ImpInfo(1, False)},
+    }
 
 
 def assert_deps_parsed(
